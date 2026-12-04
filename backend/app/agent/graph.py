@@ -1,8 +1,8 @@
 """The workflow, assembled.
 
-    guardrail ─(in scope)→ retrieve_memories → retrieve_knowledge ─(grounded)→ generate → extract_memories → END
-            │                                                     └─(out of tries)→ escalate ──────────────→ END
-            └─(blocked)────────────────────────────────────────────────────────────────────────────────────→ END
+    guardrail ─(in scope)→ retrieve_memories → retrieve_knowledge ─(grounded)→ generate → END
+            │                                                     └─(out of tries)→ escalate → END
+            └─(blocked)──────────────────────────────────────────────────────────────────────→ END
 
 Answering one support message is not one LLM call, and writing it as one
 function hides that. As a graph, each step is a named node with typed state:
@@ -12,13 +12,21 @@ run can resume rather than restart.
 The guardrail runs first: an out-of-scope, injection or unsafe message is
 deflected before any retrieval or generation happens, and the run ends. An
 in-scope message follows the full path — the two retrieval steps run before
-generation because their results become prompt context, and extraction runs
-after, because it reads the exchange that generation produced.
+generation because their results become prompt context.
 
 The second branch sits after retrieval for the same reason: it is the first
 point at which it is known whether the agent has anything to answer *from*.
 A turn that found nothing, after a run of turns that also found nothing, is
 handed to a human rather than answered again. See `agent.escalation`.
+
+The graph ends at `generate`, and what the graph contains is now a rule:
+**only work the reply waits on**. Memory extraction used to be a seventh node
+after `generate`, which made the customer wait on a Gemini call that could not
+change the answer they were already owed — `invoke()` is one blocking call, so
+"last in the graph" and "off the request" are not the same thing. It is now
+scheduled by the API layer after the response is sent; see
+`app.memory.ingest`. Nothing downstream read its result, so removing it changed
+the topology and nothing else.
 """
 
 from functools import lru_cache
@@ -31,7 +39,6 @@ from app.agent.checkpointer import get_checkpointer
 from app.agent.nodes import (
     check_guardrail,
     escalate,
-    extract_memories,
     generate,
     retrieve_knowledge,
     retrieve_memories,
@@ -44,7 +51,6 @@ GUARDRAIL = "guardrail"
 RETRIEVE_MEMORIES = "retrieve_memories"
 RETRIEVE_KNOWLEDGE = "retrieve_knowledge"
 GENERATE = "generate"
-EXTRACT_MEMORIES = "extract_memories"
 ESCALATE = "escalate"
 
 
@@ -77,7 +83,6 @@ def build_graph() -> StateGraph:
     builder.add_node(RETRIEVE_MEMORIES, retrieve_memories)
     builder.add_node(RETRIEVE_KNOWLEDGE, retrieve_knowledge)
     builder.add_node(GENERATE, generate)
-    builder.add_node(EXTRACT_MEMORIES, extract_memories)
     builder.add_node(ESCALATE, escalate)
 
     builder.add_edge(START, GUARDRAIL)
@@ -92,8 +97,9 @@ def build_graph() -> StateGraph:
         _route_after_knowledge,
         {GENERATE: GENERATE, ESCALATE: ESCALATE},
     )
-    builder.add_edge(GENERATE, EXTRACT_MEMORIES)
-    builder.add_edge(EXTRACT_MEMORIES, END)
+    # Generation is the end of the run. What the exchange is worth remembering
+    # is decided after the reply has been sent, outside the graph.
+    builder.add_edge(GENERATE, END)
     # A handover is terminal: nothing is generated and nothing is learned.
     builder.add_edge(ESCALATE, END)
 

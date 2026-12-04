@@ -15,11 +15,17 @@ from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import SigninRequest, SignupRequest, UserOut
-from app.auth.security import create_access_token, hash_password, verify_password
+from app.auth.security import (
+    create_access_token,
+    hash_password,
+    verify_nonexistent_account,
+    verify_password,
+)
 from app.config import get_settings
 from app.database.connection import get_db
 from app.database.models import User
 from app.database.repositories import users as user_repo
+from app.ratelimit import limit_auth
 
 logger = logging.getLogger("csam.auth")
 
@@ -30,6 +36,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # One message for "no such email" and "wrong password". Two messages is an
 # account-enumeration oracle: an attacker learns which addresses are registered
 # without ever guessing a password.
+#
+# The message is only half of it. Both paths must also take the same *time* —
+# see `verify_nonexistent_account` — and the endpoints are rate-limited, which
+# is what keeps signup's unavoidable 409 from being a usable oracle of its own.
 INVALID_CREDENTIALS = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="Incorrect email or password",
@@ -53,7 +63,12 @@ class AuthResponse(UserOut):
     token_type: str = "bearer"
 
 
-@router.post("/signup", response_model=AuthResponse, status_code=201)
+@router.post(
+    "/signup",
+    response_model=AuthResponse,
+    status_code=201,
+    dependencies=[Depends(limit_auth)],
+)
 def signup(
     payload: SignupRequest, response: Response, db: Session = Depends(get_db)
 ) -> AuthResponse:
@@ -82,12 +97,22 @@ def signup(
     return AuthResponse(id=user.id, name=user.name, email=user.email, access_token=token)
 
 
-@router.post("/signin", response_model=AuthResponse)
+@router.post(
+    "/signin", response_model=AuthResponse, dependencies=[Depends(limit_auth)]
+)
 def signin(
     payload: SigninRequest, response: Response, db: Session = Depends(get_db)
 ) -> AuthResponse:
     user = user_repo.get_by_email(db, payload.email)
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        # Deliberately not folded into the condition below. `or` short-circuits,
+        # so an unknown address would skip Argon2id entirely and answer in a
+        # fraction of the time a real one takes — a timing oracle that
+        # enumerates accounts just as well as two different error messages.
+        verify_nonexistent_account(payload.password)
+        logger.info("failed signin attempt")
+        raise INVALID_CREDENTIALS
+    if not verify_password(payload.password, user.password_hash):
         logger.info("failed signin attempt")
         raise INVALID_CREDENTIALS
 

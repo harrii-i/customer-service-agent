@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 
 from app.agent import nodes
 from app.agent.graph import (
-    EXTRACT_MEMORIES,
     GENERATE,
     GUARDRAIL,
     RETRIEVE_KNOWLEDGE,
@@ -58,14 +57,13 @@ def test_graph_has_the_named_steps():
         RETRIEVE_MEMORIES,
         RETRIEVE_KNOWLEDGE,
         GENERATE,
-        EXTRACT_MEMORIES,
     } <= nodes_in_graph
 
 
-def test_guardrail_runs_first_then_retrieval_generation_and_extraction():
+def test_guardrail_runs_first_then_retrieval_and_generation():
     """Order is the design, not an accident: the guardrail decides before any
-    work is done, retrieved material has to exist before it can be prompt
-    context, and extraction reads what generation produced."""
+    work is done, and retrieved material has to exist before it can be prompt
+    context."""
     edges = {
         (edge.source, edge.target)
         for edge in build_graph().compile().get_graph().edges
@@ -74,8 +72,20 @@ def test_guardrail_runs_first_then_retrieval_generation_and_extraction():
     assert (GUARDRAIL, RETRIEVE_MEMORIES) in edges
     assert (RETRIEVE_MEMORIES, RETRIEVE_KNOWLEDGE) in edges
     assert (RETRIEVE_KNOWLEDGE, GENERATE) in edges
-    assert (GENERATE, EXTRACT_MEMORIES) in edges
-    assert (EXTRACT_MEMORIES, "__end__") in edges
+    assert (GENERATE, "__end__") in edges
+
+
+def test_the_graph_contains_only_work_the_reply_waits_on():
+    """Regression, and the rule that replaced a node.
+
+    Memory extraction was a node on `generate -> extract_memories -> END`.
+    `invoke()` is one blocking call, so being last in the graph still put a
+    third Gemini round-trip in front of the customer's answer. Nothing may be
+    added back to this graph that the reply does not depend on.
+    """
+    nodes_in_graph = set(build_graph().compile().get_graph().nodes)
+    assert "extract_memories" not in nodes_in_graph
+    assert not hasattr(nodes, "extract_memories")
 
 
 def test_a_blocked_message_can_skip_straight_to_the_end():

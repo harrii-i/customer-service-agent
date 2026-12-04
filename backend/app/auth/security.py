@@ -78,6 +78,36 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
+@lru_cache
+def _decoy_hash() -> str:
+    """An Argon2id digest of a value no one can present.
+
+    Computed once, lazily, so importing this module stays free and the cost is
+    paid on the first sign-in attempt rather than at startup.
+    """
+    return _hasher.hash(uuid.uuid4().hex)
+
+
+def verify_nonexistent_account(password: str) -> bool:
+    """Spend the same work as a real verification, and always fail.
+
+    Signin returns one message for "no such email" and "wrong password" so
+    that neither confirms whether an address is registered. The message was
+    identical; the *timing* was not. Argon2id is deliberately slow, and
+    `user is None or not verify_password(...)` short-circuits, so an unknown
+    address skipped the hash entirely and answered in a fraction of the time an
+    existing one took. That difference is readable over the network and
+    enumerates accounts just as effectively as two different error strings.
+
+    Always returns False, so a caller cannot accidentally treat it as a pass.
+    """
+    # Through `verify_password` rather than the hasher directly, so this path
+    # inherits the same "never raise on a bad digest" guarantee as the real one
+    # and cannot turn a sign-in attempt into a 500.
+    verify_password(password, _decoy_hash())
+    return False
+
+
 def create_access_token(user_id: uuid.UUID) -> str:
     now = datetime.now(timezone.utc)
     payload = {

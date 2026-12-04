@@ -68,19 +68,26 @@ def extraction_instruction(today: date | None = None) -> str:
     return EXTRACTION_TEMPLATE.format(today=(today or date.today()).isoformat())
 
 
-def extract(user_message: str, assistant_message: str) -> list[dict]:
+def extract(user_message: str, assistant_message: str) -> list[dict] | None:
     """Candidate memories from one exchange. Never raises.
 
-    Returns [] when nothing qualifies *and* when extraction fails. Both mean
-    the same thing to the caller: there is nothing new to remember. Failing to
-    remember must never fail the customer's reply.
+    Returns `[]` when the model ran and nothing qualified — a good and common
+    answer — and `None` when it could not run at all: no API key, the model
+    unreachable, an unparsable result.
+
+    Those were one value once, on the grounds that both mean "nothing new to
+    remember". That is true of the reply, which neither may ever fail, but it
+    is not true of the *exchange*: one has been considered and is finished,
+    the other has not been considered at all and should be looked at again.
+    Collapsing them made a transient Gemini failure indistinguishable from a
+    greeting, and silently dropped whatever the customer had just said.
     """
     exchange = f"Customer said:\n{user_message}\n\nAssistant replied:\n{assistant_message}"
     result = generate_json(extraction_instruction(), exchange, Extraction)
 
     if not isinstance(result, Extraction):
         logger.warning("memory extraction produced nothing usable")
-        return []
+        return None
 
     candidates = [
         {"content": m.content.strip(), "type": m.type}

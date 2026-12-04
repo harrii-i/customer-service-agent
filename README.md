@@ -55,10 +55,13 @@ documentation. **LangGraph** orchestrates the multi-step AI workflow.
 
 ### Why each piece
 
-- **LangGraph** — answering one message is not one LLM call. It is retrieve
-  memories → retrieve documents → generate → extract memories → save. LangGraph
-  makes those steps explicit named nodes with typed state, so each is testable
-  on its own and the whole run is checkpointed and resumable.
+- **LangGraph** — answering one message is not one LLM call. It is screen the
+  message → retrieve memories → retrieve documents → generate. LangGraph makes
+  those steps explicit named nodes with typed state, so each is testable on its
+  own and the whole run is checkpointed and resumable. Deciding what to
+  *remember* from the exchange is deliberately not one of those nodes: it
+  cannot change the reply, so it runs after the reply has been sent rather than
+  making the customer wait on another model call.
 - **PostgreSQL** — conversations and messages are relational, queried by owner,
   and must survive a restart. It also backs LangGraph's checkpointer, so
   workflow state and application state share one durable store.
@@ -212,17 +215,28 @@ fake client.
 ## Configuration
 
 Nothing tunable is hard-coded. See `backend/.env.example`:
-`DATABASE_URL`, `CHECKPOINTER_POOL_SIZE`, `GEMINI_MODEL`,
-`GEMINI_TEMPERATURE`, `GEMINI_MAX_OUTPUT_TOKENS`, `GEMINI_THINKING_LEVEL`,
-`CHROMA_PATH`, `MEMORY_TOP_K`, `MEMORY_SIMILARITY_THRESHOLD`,
-`MEMORY_DEDUP_THRESHOLD`, `KNOWLEDGE_TOP_K`, `KNOWLEDGE_SIMILARITY_THRESHOLD`,
-`KNOWLEDGE_CHUNK_SIZE`, `KNOWLEDGE_CHUNK_OVERLAP`, `HISTORY_MESSAGE_LIMIT`,
-`MAX_MESSAGE_CHARS`, `RETRIEVAL_CONTEXT_TURNS`, `JWT_SECRET`, `JWT_ALGORITHM`,
-`JWT_EXPIRE_MINUTES`, `PASSWORD_MIN_LENGTH`, `AUTH_COOKIE_NAME`,
-`AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`.
+`DATABASE_URL`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `CHECKPOINTER_POOL_SIZE`,
+`GEMINI_MODEL`, `GEMINI_TEMPERATURE`, `GEMINI_MAX_OUTPUT_TOKENS`,
+`GEMINI_THINKING_LEVEL`, `CHROMA_PATH`, `MEMORY_TOP_K`,
+`MEMORY_SIMILARITY_THRESHOLD`, `MEMORY_DEDUP_THRESHOLD`, `KNOWLEDGE_TOP_K`,
+`KNOWLEDGE_SIMILARITY_THRESHOLD`, `KNOWLEDGE_CHUNK_SIZE`,
+`KNOWLEDGE_CHUNK_OVERLAP`, `HISTORY_MESSAGE_LIMIT`, `MAX_MESSAGE_CHARS`,
+`RETRIEVAL_CONTEXT_TURNS`, `RATE_LIMIT_ENABLED`, `AUTH_RATE_LIMIT`,
+`CHAT_RATE_LIMIT`, `JWT_SECRET`, `JWT_ALGORITHM`, `JWT_EXPIRE_MINUTES`,
+`PASSWORD_MIN_LENGTH`, `AUTH_COOKIE_NAME`, `AUTH_COOKIE_SECURE`,
+`AUTH_COOKIE_SAMESITE`.
 
 **Set `AUTH_COOKIE_SECURE=true` wherever the site is served over HTTPS.** It is
 false by default only so the `http://localhost` dev setup works.
+
+**Behind a proxy, run uvicorn with `--proxy-headers` and
+`--forwarded-allow-ips=<proxy>`.** The per-IP rate limit uses the peer address
+and deliberately ignores `X-Forwarded-For` — a header the client controls is
+not an identity — so without this the limit counts the proxy as one client.
+
+**The three connection pools are one budget.** The worst case per process is
+`DB_POOL_SIZE + DB_MAX_OVERFLOW + CHECKPOINTER_POOL_SIZE` (20 by default),
+against PostgreSQL's default `max_connections` of 100.
 
 ### The similarity thresholds are measured, not guessed
 
@@ -248,14 +262,20 @@ backend/
     config.py          all tunables, from the environment
     api/               auth.py chat.py conversations.py memories.py
     auth/              security.py dependencies.py schemas.py
+    ratelimit.py       per-IP and per-account sliding windows
+    locks.py           one mutex per conversation, so turns cannot interleave
     agent/             state.py nodes.py graph.py prompts.py
+                       guardrail.py escalation.py checkpointer.py
     database/          connection.py models.py repositories/
     memory/            store.py retriever.py extractor.py deduplicator.py
+                       ingest.py (remembering, scheduled after the reply)
     rag/               chunker.py ingestion.py retriever.py
     chroma.py          the ChromaDB client and its two collections
     llm/gemini.py      the only place Gemini is called
   knowledge/           support documentation (markdown)
-  scripts/             ingest_knowledge.py
+  evals/               dataset.json gold.py metrics.py
+  scripts/             ingest_knowledge.py inspect_vectors.py
+                       backfill_memories.py
   migrations/          alembic schema migrations
   tests/
 frontend/

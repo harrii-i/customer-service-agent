@@ -58,6 +58,8 @@ backend/app/
 
   api/                 auth.py  chat.py  conversations.py  memories.py
   auth/                security.py (Argon2id + JWT)  dependencies.py  schemas.py
+  ratelimit.py         per-IP and per-account sliding windows
+  locks.py             one mutex per conversation, so turns cannot interleave
 
   agent/
     state.py           AgentContext (per-run input) | AgentState (checkpointed)
@@ -96,22 +98,41 @@ Two boundaries are enforced by convention and worth preserving:
 `POST /chat` — [`app/api/chat.py`](backend/app/api/chat.py).
 
 ```text
- 1. get_current_user          JWT from httpOnly cookie, else Bearer header.
-                              The user id is NEVER read from the request body.
- 2. validate                  non-empty, <= max_message_chars (4000) -> 400
- 3. ownership check           get_conversation_for_user -> 404 if not yours
- 4. persist the user message  BEFORE the graph runs, so a failed run never
-                              loses what the customer typed
- 5. load history              recent_messages(limit=20), oldest-first
- 6. derive prior outcomes     escalation.outcomes_from(history) — no extra query
- 7. graph.invoke(...)         context=AgentContext(...), thread_id=conversation.id
- 8. classify the outcome      escalation.classify_outcome(result)
- 9. persist the reply         with context={"outcome", "memories", "sources"}
-10. structured log            message contents deliberately not logged
-11. ChatResponse              message, memory_used, memories[], sources[]
+ 1. limit_chat                 JWT from httpOnly cookie, else Bearer header,
+                               then the per-account rate limit. The user id is
+                               NEVER read from the request body.
+ 2. validate                   non-empty, <= max_message_chars (4000) -> 400
+ 3. ownership check            get_conversation_for_user -> 404 if not yours
+ 4. take the conversation lock one turn at a time, or 409
+ 5. persist the user message   BEFORE the graph runs, so a failed run never
+                               loses what the customer typed
+ 6. load history               recent_messages(limit=20), oldest-first
+ 7. derive prior outcomes      escalation.outcomes_from(history) — no extra query
+ 8. graph.invoke(...)          context=AgentContext(...), thread_id=conversation.id
+ 9. classify the outcome       escalation.classify_outcome(result)
+10. persist the reply          with context={"outcome", "memories", "sources"}
+    ── release the lock ──
+11. schedule remembering       background task, only for a learnable outcome
+12. structured log             message contents deliberately not logged;
+                               the latency it reports is what the customer waited
+13. ChatResponse               message, memory_used, memories[], sources[]
 ```
 
-Two decisions in that sequence carry weight:
+Four decisions in that sequence carry weight:
+
+**Authentication is what applies the rate limit.** `limit_chat` depends on
+`get_current_user` and returns it, so a request with no token is rejected as
+unauthenticated rather than as rate-limited, the limit is keyed to an account
+that has been *proven* rather than claimed, and an endpoint cannot ask for the
+user while forgetting the limit.
+
+**One turn of a conversation at a time.** A conversation is sequential by
+nature. Two concurrent runs would interleave the transcript, race the
+checkpoint for this `thread_id`, and each miss the other's outcome when
+counting a run of ungrounded replies. A duplicate is refused rather than
+queued — see [`app/locks.py`](backend/app/locks.py) — because waiting would
+hold a threadpool worker for the length of two Gemini calls to serve what is
+almost certainly a double-submit.
 
 **The user message is persisted before the graph runs.** So `history` already
 ends with the current message, and no node has to special-case "the thing being
@@ -139,13 +160,18 @@ guardrail ──(blocked)──────────────────�
   ▼
 retrieve_memories ──► retrieve_knowledge ──(grounded, or still trying)──► generate
                                         │                                   │
-                                        └──(out of tries)──► escalate ──► END
-                                                                            ▼
-                                                                   extract_memories
-                                                                            │
-                                                                            ▼
-                                                                           END
+                                        └──(out of tries)──► escalate ──► END ◄┘
 ```
+
+**The graph contains only work the reply waits on.** That is a rule, not a
+description. Memory extraction used to be a seventh node after `generate`, on
+the grounds that running last meant the customer did not wait for it. That was
+wrong: `invoke()` is a single blocking call, so a node at the end of the graph
+still finishes before the endpoint can return, and the customer waited on a
+third Gemini round-trip that could not change the answer they were already
+owed. It is now scheduled as a background task once the response has been sent
+— see §"Remembering, after the fact". Nothing downstream read its result, so
+taking it out changed the topology and nothing else.
 
 **Two conditional edges, and both decide on the same principle:** the decision
 itself is a pure function elsewhere; the router only maps it onto an edge.
@@ -157,7 +183,7 @@ itself is a pure function elsewhere; the router only maps it onto an edge.
 
 Everything else is a fixed line. Order is the design, not an accident:
 retrieval runs before generation because its results *become* the prompt
-context, and extraction runs after because it reads what generation produced.
+context.
 
 ### The nodes
 
@@ -174,15 +200,34 @@ without a real LangGraph `Runtime`.
 - **`generate`** — builds the context block and calls Gemini. Never raises.
 - **`escalate`** — deterministic handoff reply. No model call, no retrieval,
   nothing learned.
-- **`extract_memories`** — distils the exchange into durable facts and stores
-  them. Runs *after* generate so the customer never waits on it, and is skipped
-  entirely when generation failed.
+
+### Remembering, after the fact
+
+[`app/memory/ingest.py`](backend/app/memory/ingest.py) holds what was once the
+`extract_memories` node: extract, deduplicate, store. The API layer schedules it
+with FastAPI's `BackgroundTasks` after the response has been flushed, so none of
+its cost reaches the customer. What is remembered did not change — same
+extractor, same deduplicator, same order.
+
+Only a turn that actually produced an answer is scheduled, which the endpoint
+decides from the persisted `outcome` rather than from `llm_success`: a blocked
+deflection and a handover both report `llm_success=True`, and a pleasantry
+carries no durable fact the extractor would keep anyway.
+
+Moving work off the request buys latency and costs durability, so the trade is
+made explicit. Each assistant message carries a `memory_extracted` flag, set
+only when extraction actually ran; an exchange the model could not be reached
+for stays unmarked, and `scripts/backfill_memories.py` finds and retries it.
+This is why `extractor.extract` distinguishes `[]` ("ran, nothing qualified")
+from `None` ("could not run") — collapsing them made a Gemini outage
+indistinguishable from a greeting.
 
 ### Cost per turn
 
-Up to **three Gemini calls**: guardrail classification, generation, memory
-extraction. A blocked turn makes one. An escalated turn makes one. All three
-are stubbed in tests.
+**Two Gemini calls on the request path** — guardrail classification and
+generation — and **one after it**, memory extraction, which the customer never
+waits on. A blocked turn makes one. An escalated turn makes one, and learns
+nothing. All three are stubbed in tests.
 
 ---
 
@@ -463,8 +508,20 @@ the environment via pydantic-settings. Nothing is hard-coded at a call site.
 | `history_message_limit` | 20 | turns handed to the model |
 | `retrieval_context_turns` | 2 | prior customer turns joined to the query |
 | `escalation_ungrounded_limit` | 3 | consecutive ungrounded turns before handoff |
-| `max_message_chars` | 4000 | inbound cost/abuse control |
+| `max_message_chars` | 4000 | inbound cost/abuse control, per request |
 | `gemini_thinking_level` | minimal | pinned so latency and cost do not drift |
+| `rate_limit_enabled` | true | the switch the test suite turns off |
+| `auth_rate_limit` | 10 / 60s | per IP, signup and signin together |
+| `chat_rate_limit` | 20 / 60s | per account; each message costs 3 Gemini calls |
+| `db_pool_size` / `db_max_overflow` | 5 / 10 | SQLAlchemy's share of the connection budget |
+| `checkpointer_pool_size` | 5 | the checkpointer's own psycopg pool |
+
+**The connection pools are one budget, not three settings.** The worst case per
+process is `db_pool_size + db_max_overflow + checkpointer_pool_size` — 20 with
+these defaults, against PostgreSQL's default `max_connections` of 100. Left at
+their library defaults, the ceiling is discovered under load instead of decided.
+Raise the SQLAlchemy numbers before the checkpointer's: every endpoint takes a
+session, only `/chat` touches a checkpoint.
 
 **The similarity thresholds are measured, not guessed.** The reasoning behind
 each number is in the comments next to it, with the observed score ranges that
@@ -483,7 +540,7 @@ TEST_DATABASE_URL=postgresql+psycopg://postgres:<password>@localhost:5432/csam_t
   .venv/bin/pytest -q
 ```
 
-**241 tests** — 215 ordinary, 26 evaluation.
+**282 tests** — 256 ordinary, 26 evaluation.
 
 ```bash
 pytest -m "not evals"   # ordinary suite only
@@ -509,6 +566,23 @@ The whole design is in [`tests/conftest.py`](backend/tests/conftest.py):
   transaction. LangGraph's migration uses `CREATE INDEX CONCURRENTLY`, which
   waits on open transactions; called mid-request it waits on that request's own
   session and hangs forever.
+- **Rate limiting is off, and the per-process registries are reset between
+  tests.** The suite makes far more requests per client than a person would, so
+  the real limits would fail tests that are not about limiting at all;
+  `tests/test_rate_limiting.py` switches it back on with small limits of its
+  own. The rate limiter and the conversation-lock registry are module-level
+  singletons by design, which makes them shared mutable state across tests —
+  hence the autouse reset.
+
+Two things that are awkward to test are tested without timing:
+
+**The rate limiter takes an injected clock.** A test that calls `time.sleep` is
+slow *and* proves less — that something expired eventually, not that the
+boundary is where it was meant to be.
+
+**The conversation lock is a real mutex in this process**, so a test that holds
+it is, from the endpoint's point of view, indistinguishable from another request
+holding it. No threads, no waiting, no flake.
 
 Two fixtures are worth knowing before writing a test:
 
@@ -600,12 +674,20 @@ regresses.
    from.
 6. **Nothing is learned from a failed or deflected turn.** There is no real
    exchange to learn from, and fallback text is not something the customer said.
+   The endpoint decides this from the persisted `outcome`, not from
+   `llm_success` — a deflection and a handover both report success.
 7. **The checkpoint is not a transcript.** `history` and `user_message` live in
    `AgentContext` and must stay there.
 8. **No database session enters graph state.**
-9. **Tests never call Gemini, and never touch `./data/chroma`.**
-10. **Message contents are never logged.** Structured logs carry ids, counts
-    and outcomes only.
+9. **The graph contains only work the reply waits on.** Anything that does not
+   shape the answer belongs after the response, not in a node. This is what
+   memory extraction violated by sitting at the end of a blocking `invoke()`.
+10. **One turn of a conversation at a time.** Turns are sequential; a second
+    concurrent one is refused rather than interleaved.
+11. **Tests never call Gemini, and never touch `./data/chroma`.**
+12. **Message contents are never logged.** Structured logs carry ids, counts
+    and outcomes only — and never a rate-limit key, which is an IP address or a
+    user id.
 
 ---
 
@@ -649,6 +731,33 @@ support attempt — today's behaviour, so no regression, but no improvement
 either.
 
 **Answer quality is unmeasured.** See §11.
+
+**This is a single-process deployment, and two things now assume it.** The
+embedded ChromaDB client owns a local directory, so a second replica would
+either need its own copy of every memory or fight the first over the same
+files — that was already true, and it is the reason the limit was acceptable.
+What is new is that `app/ratelimit.py` and `app/locks.py` keep their state in
+the process, which makes the assumption load-bearing rather than incidental:
+with N replicas, each enforces the rate limit separately (effective limit × N)
+and each has its own conversation mutex (so two replicas could still interleave
+one conversation's turns). All three have the same exit — a shared store for
+the counters and locks (Redis, or PostgreSQL advisory locks on a dedicated
+connection), and Chroma in server mode or pgvector — and none of it is worth
+building before there is traffic that needs a second replica.
+
+**Memory extraction can be lost and must be swept up.** It runs after the
+response is sent, so a process stopped in between leaves an exchange nobody
+learned from. The `memory_extracted` flag and `scripts/backfill_memories.py`
+make that recoverable rather than silent, but nothing runs the backfill
+automatically — it is a manual script today, and a periodic job is the obvious
+next step.
+
+**Signup still confirms whether an address is registered.** `409 Email already
+registered` is an enumeration oracle. Closing it properly means accepting the
+signup and sending a "you already have an account" email out of band, which
+needs mail infrastructure this project does not have. Signin's equivalent leak
+*is* closed, in both the message and the timing, and the rate limit is what
+keeps the remaining 409 from being practical to walk a list through.
 
 **The README is drifting.** Its `Layout` section predates `guardrail.py`,
 `escalation.py`, `checkpointer.py` and `evals/`, and its phase table stops at

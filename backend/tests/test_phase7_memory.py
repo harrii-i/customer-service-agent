@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.agent import nodes
 from app.agent.prompts import SYSTEM_INSTRUCTION, build_context_block
-from app.memory import extractor, retriever, store
+from app.memory import extractor, ingest, retriever, store
 from app.memory.extractor import ExtractedMemory, Extraction
 from tests.test_phase3_graph import make_context, make_state, runtime
 
@@ -59,9 +59,11 @@ def test_extraction_returns_candidates(monkeypatch):
 
 
 def test_extraction_failure_is_not_an_error(monkeypatch):
-    """Failing to remember must never fail the customer's reply."""
+    """Failing to remember must never fail the customer's reply — and must be
+    distinguishable from having nothing to remember. `None` says the model
+    could not run; `[]` says it ran and nothing qualified."""
     monkeypatch.setattr(extractor, "generate_json", lambda *a, **k: None)
-    assert extractor.extract("hi", "hello") == []
+    assert extractor.extract("hi", "hello") is None
 
 
 def test_blank_candidates_are_discarded(monkeypatch):
@@ -146,24 +148,33 @@ def test_retrieval_failure_degrades_instead_of_breaking(monkeypatch):
     assert nodes.retrieve_memories(make_state(), runtime()) == {"memories": []}
 
 
-def test_extract_node_stores_what_it_finds(monkeypatch):
+def test_remembering_an_exchange_stores_what_it_finds(monkeypatch):
     stub_extraction(monkeypatch, ("Customer owns a WM-200.", "product"))
-    nodes.extract_memories(
-        make_state(response="Sure.", llm_success=True),
-        runtime(make_context(user_id="u1", user_message="I own a WM-200")),
-    )
+    result = ingest.remember_exchange("u1", "I own a WM-200", "Sure.")
+    assert result == (True, 1)
     assert store.all_for_user("u1")
 
 
-def test_nothing_is_learned_from_a_failed_generation(monkeypatch):
-    """The fallback text is not something the customer said, and there is no
-    real exchange to learn from."""
-    stub_extraction(monkeypatch, ("Customer owns a WM-200.", "product"))
-    nodes.extract_memories(
-        make_state(response="Sorry, I can't reach…", llm_success=False),
-        runtime(make_context(user_id="u1")),
-    )
+def test_remembering_reports_an_extraction_that_could_not_run(monkeypatch):
+    """`attempted=False` is what distinguishes "the model ran and nothing
+    qualified" from "the model could not be reached" — and so what lets a
+    transient failure be retried instead of silently dropped."""
+    monkeypatch.setattr(extractor, "generate_json", lambda *a, **k: None)
+    assert ingest.remember_exchange("u1", "I own a WM-200", "Sure.") == (False, 0)
     assert store.all_for_user("u1") == []
+
+
+def test_remembering_survives_a_broken_store(monkeypatch):
+    """The reply has already been sent by the time this runs, so there is no
+    request left to fail — but the exchange must be reported as unattempted so
+    it is picked up again."""
+    stub_extraction(monkeypatch, ("Customer owns a WM-200.", "product"))
+    monkeypatch.setattr(
+        ingest.store,
+        "save_many",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("chroma down")),
+    )
+    assert ingest.remember_exchange("u1", "I own a WM-200", "Sure.") == (False, 0)
 
 
 # --- the headline claim ----------------------------------------------------

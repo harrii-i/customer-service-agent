@@ -23,6 +23,11 @@ os.environ["CHROMA_PATH"] = tempfile.mkdtemp(prefix="csam-chroma-test-")
 # Tests sign real tokens. A fixed test key keeps runs reproducible and is
 # never the key any deployment uses.
 os.environ.setdefault("JWT_SECRET", "test-only-secret-at-least-32-bytes-long!!")
+# The suite makes far more requests per "client" than any person would, so the
+# production limits would fail tests that are not about rate limiting at all.
+# Off by default; the rate-limit tests turn it back on for themselves, which
+# also keeps each of them explicit about the limit it is exercising.
+os.environ["RATE_LIMIT_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
@@ -30,7 +35,9 @@ from sqlalchemy import text  # noqa: E402
 from app.agent import guardrail as agent_guardrail  # noqa: E402
 from app.agent import nodes as agent_nodes  # noqa: E402
 from app.chroma import knowledge_collection, memory_collection  # noqa: E402
+from app.locks import conversation_locks  # noqa: E402
 from app.memory import extractor as memory_extractor  # noqa: E402
+from app.ratelimit import limiter as rate_limiter  # noqa: E402
 from app.agent.checkpointer import setup_checkpointer  # noqa: E402
 from app.database.connection import engine  # noqa: E402
 from app.database.models import Base  # noqa: E402
@@ -82,6 +89,21 @@ def _clean_tables():
             ).scalar()
             if exists:
                 connection.execute(text(f"TRUNCATE {table} CASCADE"))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _clean_process_state():
+    """Reset the two per-process registries between tests.
+
+    Both are module-level singletons by design — a second rate limiter would
+    let through the limit again, and a second lock registry would hand out the
+    same conversation's mutex twice. That makes them shared mutable state
+    across tests, so a test that hits a limit or holds a lock would otherwise
+    change the result of the next one.
+    """
+    rate_limiter.reset()
+    conversation_locks.reset()
     yield
 
 

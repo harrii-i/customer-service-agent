@@ -18,6 +18,19 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+psycopg://postgres:postgres@localhost:5432/csam"
     )
+    # --- Connection budget -------------------------------------------------
+    # Three pools draw on one server, and they have to be sized as one number
+    # or the limit is discovered in production. The worst case per process is:
+    #
+    #     db_pool_size + db_max_overflow + checkpointer_pool_size
+    #
+    # which with the defaults below is 5 + 10 + 5 = 20 connections, against
+    # PostgreSQL's default max_connections of 100. That leaves room for a few
+    # processes, migrations and a psql session. Raise the SQLAlchemy numbers
+    # before the checkpointer's: request handlers outnumber graph runs, since
+    # every endpoint takes a session and only `/chat` touches a checkpoint.
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     # Separate from SQLAlchemy's pool: the checkpointer holds its own psycopg
     # connections and competes for the same server max_connections.
     checkpointer_pool_size: int = 5
@@ -97,6 +110,23 @@ class Settings(BaseSettings):
     max_message_chars: int = 4000
 
     frontend_origin: str = "http://localhost:3000"
+
+    # --- Rate limiting ------------------------------------------------------
+    # `max_message_chars` caps how big one request is; these cap how many there
+    # can be. Per process — see `app.ratelimit` for why that is the right scope
+    # today and what to change when it stops being.
+    rate_limit_enabled: bool = True
+    # Per IP, across signup and signin together. Generous for a person typing a
+    # password wrong, far too small to walk a list of addresses through
+    # signup's 409, and small enough that an Argon2id flood cannot use password
+    # hashing as a CPU-exhaustion vector.
+    auth_rate_limit: int = 10
+    auth_rate_limit_window_seconds: int = 60
+    # Per account. A person sends a handful of messages a minute; this leaves
+    # room for an impatient one while bounding what a script can spend, since
+    # each message costs two Gemini calls on the request path and one after it.
+    chat_rate_limit: int = 20
+    chat_rate_limit_window_seconds: int = 60
 
     # --- Authentication -----------------------------------------------------
     # Signing key for JWTs. There is no usable default on purpose: a shared

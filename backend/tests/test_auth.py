@@ -137,6 +137,40 @@ def test_wrong_password_and_unknown_email_are_indistinguishable(
     assert wrong_password.json() == unknown_email.json()
 
 
+def test_an_unknown_email_still_verifies_a_password(client: TestClient, monkeypatch):
+    """The other half of the same oracle, and the one an identical message does
+    not close.
+
+    `user is None or not verify_password(...)` short-circuits, so an unknown
+    address skipped Argon2id entirely and answered in a fraction of the time a
+    real one took. That difference is readable over the network. The fix is to
+    spend the same work either way, so this asserts the work is spent —
+    measuring elapsed time would be a flaky way to test the same thing.
+    """
+    verified: list[str] = []
+    monkeypatch.setattr(
+        security,
+        "verify_password",
+        lambda password, digest: verified.append(digest) or False,
+    )
+
+    response = client.post(
+        "/auth/signin", json={"email": new_email(), "password": PASSWORD}
+    )
+
+    assert response.status_code == 401
+    assert len(verified) == 1, "an unknown address must still pay for a verification"
+    # Against a real Argon2id digest, so the cost actually matches.
+    assert verified[0].startswith("$argon2id$")
+
+
+def test_the_decoy_digest_can_never_be_signed_in_with():
+    """It stands in for an account that does not exist, so no password may
+    produce it — otherwise it would be a backdoor rather than a delay."""
+    assert security.verify_nonexistent_account(PASSWORD) is False
+    assert security.verify_nonexistent_account("") is False
+
+
 # --- tokens ----------------------------------------------------------------
 
 

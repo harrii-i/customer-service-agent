@@ -38,7 +38,7 @@ from app.agent.graph import (
 from app.agent.state import initial_state
 from app.config import get_settings
 from app.llm.gemini import FALLBACK_REPLY, LlmReply
-from app.memory import store
+from app.memory import extractor, store
 from app.rag.ingestion import ingest
 from tests.conftest import STUB_REPLY
 from tests.test_phase3_graph import make_context, make_state, runtime
@@ -232,10 +232,17 @@ def test_the_escalation_path_calls_neither_gemini_nor_the_extractor(
     client: TestClient, account, ingested, prompt_contexts, monkeypatch
 ):
     """The handover is deterministic: no generation, and nothing learned from
-    a turn in which the agent failed to answer."""
+    a turn in which the agent failed to answer.
+
+    Extraction is no longer a graph node — the endpoint schedules it as a
+    background task — so this patches the extractor itself. The assertion is
+    unchanged and is now also the test that the endpoint's outcome filter
+    matches what the node's `llm_success` guard used to do: an escalated turn
+    reports `llm_success=True`, so only the outcome distinguishes it.
+    """
     extracted = []
     monkeypatch.setattr(
-        nodes.extractor,
+        extractor,
         "extract",
         lambda *a, **k: extracted.append(a) or [],
     )

@@ -9,9 +9,14 @@ carries what the workflow found or produced. Nodes never receive a database
 session: graph state is checkpointed and must stay serialisable, so nodes that
 need their own I/O (ChromaDB) open it themselves.
 
-Retrieval and extraction are best-effort. If ChromaDB is unavailable the
-customer still gets an answer, with less context, and the failure is logged —
-never swallowed, and never allowed to take down the reply.
+Retrieval is best-effort. If ChromaDB is unavailable the customer still gets an
+answer, with less context, and the failure is logged — never swallowed, and
+never allowed to take down the reply.
+
+Every node here is on the request path, and that is now the rule rather than an
+accident: work that does not shape the reply does not belong in the graph. The
+one node that broke it — memory extraction — is gone, and lives in
+`app.memory.ingest` as a background task.
 """
 
 import logging
@@ -23,9 +28,7 @@ from app.agent.prompts import build_context_block
 from app.agent.state import AgentContext, AgentState
 from app.config import get_settings
 from app.llm.gemini import generate_reply
-from app.memory import deduplicator, extractor
 from app.memory import retriever as memory_retriever
-from app.memory import store as memory_store
 from app.rag import retriever as knowledge_retriever
 
 logger = logging.getLogger("csam.agent")
@@ -149,35 +152,14 @@ def escalate(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
 
 
 def generate(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
-    """Ask Gemini for the reply, with whatever was retrieved as context."""
+    """Ask Gemini for the reply, with whatever was retrieved as context.
+
+    The last node on the answering path. Remembering what was said used to
+    follow it here, inside the same blocking `invoke()`, which meant the
+    customer waited for an extra model call after their answer was already
+    decided. It is now scheduled by the API layer once the reply has been
+    sent — see `app.memory.ingest`.
+    """
     context = build_context_block(state["memories"], state["documents"])
     reply = generate_reply(runtime.context.history, context=context)
     return {"response": reply.text, "llm_success": reply.ok}
-
-
-def extract_memories(state: AgentState, runtime: Runtime[AgentContext]) -> dict:
-    """Decide what in this exchange is worth remembering, and store it.
-
-    Runs after generate on purpose: remembering is a side effect of the
-    conversation, and the customer should never wait on it to see a reply.
-
-    Nothing is extracted from a failed generation — there is no real exchange
-    to learn from, and the fallback text is not something the customer said.
-    """
-    if not state["llm_success"]:
-        return {}
-
-    context = runtime.context
-    try:
-        candidates = extractor.extract(context.user_message, state["response"])
-        fresh = deduplicator.filter_new(context.user_id, candidates)
-        if fresh:
-            memory_store.save_many(context.user_id, fresh)
-        logger.info(
-            "memory extraction: %d candidate(s), %d stored",
-            len(candidates),
-            len(fresh),
-        )
-    except Exception:
-        logger.exception("memory extraction failed; reply is unaffected")
-    return {}
