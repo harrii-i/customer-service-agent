@@ -72,3 +72,19 @@ def get_current_user(
         logger.info("token subject no longer exists")
         raise UNAUTHENTICATED
     return user
+
+
+STAFF_ONLY = HTTPException(
+    status_code=status.HTTP_403_FORBIDDEN, detail="Support staff only"
+)
+
+
+def require_staff(current_user: User = Depends(get_current_user)) -> User:
+    """The authenticated account, if it is a support agent; 403 otherwise.
+
+    Built on `get_current_user`, so an unauthenticated request is still a 401
+    — "who are you" is answered before "are you allowed".
+    """
+    if not current_user.is_staff:
+        raise STAFF_ONLY
+    return current_user

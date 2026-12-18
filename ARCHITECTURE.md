@@ -55,8 +55,10 @@ backend/app/
                        lifespan (runs the checkpointer migration once)
   config.py            every tunable, read from the environment
   schemas.py           the only shapes the frontend ever sees
+  text.py              StorableText — normalises customer text at the edge
 
   api/                 auth.py  chat.py  conversations.py  memories.py
+                       feedback.py (rating replies)  staff.py (support inbox)
   auth/                security.py (Argon2id + JWT)  dependencies.py  schemas.py
   ratelimit.py         per-IP and per-account sliding windows
   locks.py             one mutex per conversation, so turns cannot interleave
@@ -75,12 +77,15 @@ backend/app/
   chroma.py            the ChromaDB client and its two collections
   llm/gemini.py        the only place google.genai is imported
   database/            connection.py  models.py  repositories/
+                       (users, conversations, messages, handoffs)
 
+backend/scripts/       ingest_knowledge  backfill_memories  make_staff
 backend/knowledge/     support documentation (markdown) — the RAG corpus
 backend/evals/         dataset.json  gold.py  metrics.py
 backend/migrations/    alembic
 backend/tests/
 frontend/              app/  components/  lib/api.ts  types/api.ts
+                       (see frontend/README.md)
 ```
 
 Two boundaries are enforced by convention and worth preserving:
@@ -101,21 +106,27 @@ Two boundaries are enforced by convention and worth preserving:
  1. limit_chat                 JWT from httpOnly cookie, else Bearer header,
                                then the per-account rate limit. The user id is
                                NEVER read from the request body.
- 2. validate                   non-empty, <= max_message_chars (4000) -> 400
+ 2. validate                   non-empty, <= max_message_chars (4000) -> 400.
+                               The schema has already stripped NUL bytes.
  3. ownership check            get_conversation_for_user -> 404 if not yours
  4. take the conversation lock one turn at a time, or 409
  5. persist the user message   BEFORE the graph runs, so a failed run never
                                loses what the customer typed
+ 5b. open handoff?             a human has this conversation: return now,
+                               message=None, handed_off=True. No graph, no
+                               Gemini, nothing learned. See §7.
  6. load history               recent_messages(limit=20), oldest-first
  7. derive prior outcomes      escalation.outcomes_from(history) — no extra query
  8. graph.invoke(...)          context=AgentContext(...), thread_id=conversation.id
  9. classify the outcome       escalation.classify_outcome(result)
+ 9b. escalated?                open a handoff BEFORE persisting the reply
 10. persist the reply          with context={"outcome", "memories", "sources"}
     ── release the lock ──
 11. schedule remembering       background task, only for a learnable outcome
 12. structured log             message contents deliberately not logged;
                                the latency it reports is what the customer waited
-13. ChatResponse               message, memory_used, memories[], sources[]
+13. ChatResponse               message, handed_off, memory_used, memories[],
+                               sources[]
 ```
 
 Four decisions in that sequence carry weight:
@@ -133,6 +144,22 @@ counting a run of ungrounded replies. A duplicate is refused rather than
 queued — see [`app/locks.py`](backend/app/locks.py) — because waiting would
 hold a threadpool worker for the length of two Gemini calls to serve what is
 almost certainly a double-submit.
+
+**Customer text is made storable by the schema, not by the endpoint.** The
+`message`, the signup `name` and the conversation `title` are declared as
+`StorableText` ([`app/text.py`](backend/app/text.py)), a `str` with a
+`BeforeValidator` that removes NUL (`0x00`). PostgreSQL's `text` and `jsonb`
+*cannot* hold that byte — psycopg refuses the parameter — while JSON carries it
+happily, so any client could turn a malformed field into a `DataError`, which
+is a `SQLAlchemyError`, which `main.py` reports as `503 Database unavailable`
+and logs at ERROR. Client input was being announced as a server outage, on the
+one signal that should always mean the server really is broken. Declaring it as
+a type rather than checking it per endpoint is the same reasoning as
+`get_conversation_for_user` enforcing ownership inside the query: a field added
+later inherits the guarantee instead of depending on someone remembering it.
+Stripping runs *before* the length check, so a name of nothing but NUL is still
+a 422. Nothing else is touched — tabs, newlines and every other control
+character store fine, and a support message is meant to carry them.
 
 **The user message is persisted before the graph runs.** So `history` already
 ends with the current message, and no node has to special-case "the thing being
@@ -227,7 +254,7 @@ indistinguishable from a greeting.
 **Two Gemini calls on the request path** — guardrail classification and
 generation — and **one after it**, memory extraction, which the customer never
 waits on. A blocked turn makes one. An escalated turn makes one, and learns
-nothing. All three are stubbed in tests.
+nothing. A turn in a conversation a human has makes **none**. All three are stubbed in tests.
 
 ---
 
@@ -282,9 +309,28 @@ but it will silently defeat any design that assumes otherwise.
 {"outcome": "grounded", "memories": [...], "sources": [...]}
 ```
 
-`MessageOut.from_model` reads only `memories` and `sources`, so additional keys
-are invisible to the API. That is what made adding `outcome` a zero-migration
-change. User messages keep `context = NULL`.
+`MessageOut.from_model` reads only the keys it names, so anything else is
+invisible to the API. That is what made adding `outcome` a zero-migration
+change, and the same column now carries every per-message fact:
+
+| Key | Written by | Exposed as |
+|---|---|---|
+| `outcome` | `/chat`, with the reply | — (internal; drives escalation) |
+| `memories`, `sources` | `/chat`, with the reply | `MessageOut.memories` / `.sources` |
+| `memory_extracted` | background extraction, after the reply | — |
+| `feedback` | `PUT /messages/{id}/feedback`, by the customer | `MessageOut.feedback` (rating only) |
+| `author`, `author_id` | `/staff/…/messages`, on a human's reply | `MessageOut.author` |
+
+User messages keep `context = NULL`.
+
+**Writes after creation go through `messages.merge_context`, never through
+the ORM.** It is `UPDATE … SET context = context || :patch` — the database
+merges against the row as it is at write time. A read-modify-write in Python
+erases any write that commits between its read and its write-back, and two
+writers now hit the same row in the same few seconds: background extraction
+marking a reply, and the customer rating it. `test_feedback.py` reproduces
+that interleaving deterministically, and fails against the old
+implementation.
 
 `outcome` is a closed set — `grounded`, `ungrounded`, `blocked`, `escalated`,
 `failed`, `courtesy`, plus `unknown` for rows written before the field existed.
@@ -395,10 +441,11 @@ since neither copy is in the store yet.
 **Retrieve** ([`memory/retriever.py`](backend/app/memory/retriever.py)) — two
 sources, merged:
 
-- **Profile facts** (`memory_always_types` = `identity`, `product`) are surfaced
-  **unconditionally**, capped at `memory_profile_limit` (6). "Who am I?" shares
-  no words with "Customer's name is …" and scores far below any usable floor;
-  gating these on similarity made the agent deny knowing what it held.
+- **Profile facts** (`memory_always_types` = `identity`, `product`) are fetched
+  by type and surfaced **unconditionally**, capped at `memory_profile_limit`
+  (6). "Who am I?" shares no words with "Customer's name is …" and scores far
+  below any usable floor; gating these on similarity made the agent deny
+  knowing what it held.
 - **Everything else** stays similarity-gated at `memory_similarity_threshold`
   (0.30). Without a floor every message recalls the nearest memory whether or
   not it relates, and the agent opens a delivery question by mentioning an old
@@ -409,6 +456,27 @@ sources, merged:
 > turn**. Any logic treating "memories exist" as "the question was answered"
 > will be wrong for every returning customer. `escalation.has_grounding`
 > exists precisely to not make that mistake.
+
+Two details make that merge behave, and both were once wrong:
+
+**The similarity search excludes the always-types in the Chroma `where`, not
+afterwards in Python** (`store.search(..., exclude_types=always)`). `top_k` is
+a budget of result slots, and a caller that discards what comes back has
+already spent them — they cannot be refilled. A customer with five appliance
+facts filled all five slots with memories that were being fetched
+unconditionally anyway, so a genuinely relevant `issue` scoring 0.589 against a
+0.30 floor was never retrieved. Because `has_grounding` discounts profile facts
+— the note above, and §7 — the turn then read as *ungrounded* and counted
+toward escalation: a well-remembered customer handed to a human over a question
+the agent was holding the answer to. The default is `()`, because
+`memory.deduplicator` calls the same function and must still see every type —
+otherwise each repeat mention of an appliance is stored again.
+
+**The profile cap ranks by the order `memory_always_types` lists**, identity
+before product, so the cap falls on the long tail. It used to keep whatever
+order Chroma returned, which meant a customer with enough appliances could lose
+their own name — the exact question these types are surfaced unconditionally to
+answer. `sorted` is stable, so order within a type is untouched.
 
 ---
 
@@ -471,6 +539,59 @@ given in §6. A memory with an unrecognised type counts *as* grounding — we
 cannot tell whether it was surfaced unconditionally, and under-escalating is
 the safer error.
 
+### Human handoff — what happens after escalation
+
+Escalating used to mean the handover reply and a log line. Nothing was
+recorded and nobody was told, so the customer was promised a person who would
+never arrive — and the next message was answered by the AI as if it had never
+said it. Now:
+
+```text
+escalate ──► handoffs row (waiting) ──► claimed by a support agent ──► resolved
+                │                            │                            │
+   AI silent in this conversation ───────────┴──── staff reply as "agent" ┘
+                                                     AI resumes on resolve
+```
+
+**The handoff is written before the handover reply**, inside the same lock.
+If anything fails between the two, the failure is a customer who is queued
+without having been told — not one who was told and is in no queue.
+
+**While a handoff is open, `/chat` records the message and returns
+`message=None, handed_off=True`.** No graph run, no Gemini call, nothing
+learned. Answering over a person who has just been told "a human will pick
+this up" is exactly what the handoff exists to end. The check is inside the
+conversation lock, so it cannot race the escalation that opens one.
+
+**Status is derived, not stored**: `resolved_at` set → resolved, else
+`claimed_by` set → claimed, else waiting. A status column could disagree with
+the columns it summarises. A partial unique index
+(`conversation_id WHERE resolved_at IS NULL`) makes a second open handoff for
+one conversation impossible, not merely unreachable.
+
+**Claim and resolve are single conditional `UPDATE`s**, with `rowcount` as the
+answer. Two support agents claiming the same conversation at once is the
+ordinary case for a shared queue, and check-then-set would let both believe
+they had it. Replying to an unclaimed handoff claims it. Any staff member may
+resolve — an abandoned handoff nobody else could close would keep the AI
+silent in that conversation forever.
+
+**Staff replies and resolve take the conversation lock** `/chat` uses, so a
+human's message cannot interleave with a customer turn being written, and
+resolving cannot land between a customer's message being recorded and the
+decision whether the AI answers it. Contention is a 409, never a wait.
+
+**A human's reply is the support side of the conversation.** It is stored as
+role `"agent"` and `llm/gemini.py` maps it to Gemini's `"model"` role, so when
+the AI resumes it knows what the person already told the customer. It is
+skipped by `outcomes_from` (only the AI's turns count toward a run), and the
+`escalated` outcome before it has already reset the run, so a resolved
+conversation starts counting from zero.
+
+There is no push channel. The customer's page polls the conversation every 5 s
+while a handoff is open; the inbox polls the queue every 10 s and the open
+handoff every 5 s. All polling pauses while the tab is hidden.
+
 ---
 
 ## 8. Identity and isolation
@@ -487,6 +608,22 @@ used as the `where` filter. `test_the_graph_receives_the_authenticated_user_id`
 posts a *different* user id in the request body and asserts the token's id is
 what the retriever sees — if a body field could set it, every isolation
 guarantee in the system would be bypassable in one request.
+
+### Support staff
+
+`users.is_staff` is the only role. **Nothing in the API sets it** —
+`scripts/make_staff.py` is the way in, so an account can never grant itself
+access, and a signup body carrying `"is_staff": true` is ignored (pinned by a
+test). `require_staff` builds on `get_current_user`, so an anonymous request
+is a 401 before it is a 403.
+
+**Staff reach a customer's conversation only through a handoff.** No staff
+route takes a conversation id or a user id; every one takes a handoff id. A
+support agent can read and answer what was escalated to them, plus that
+customer's memories — the handover reply promises they "will be able to see
+your account" — and cannot browse anyone else's history. `UserOut.is_staff`
+exists only so the UI can offer the inbox; flipping it in the browser gets a
+403 from every staff route.
 
 ---
 
@@ -540,7 +677,7 @@ TEST_DATABASE_URL=postgresql+psycopg://postgres:<password>@localhost:5432/csam_t
   .venv/bin/pytest -q
 ```
 
-**282 tests** — 256 ordinary, 26 evaluation.
+**351 tests** — 325 ordinary, 26 evaluation.
 
 ```bash
 pytest -m "not evals"   # ordinary suite only
@@ -685,9 +822,23 @@ regresses.
 10. **One turn of a conversation at a time.** Turns are sequential; a second
     concurrent one is refused rather than interleaved.
 11. **Tests never call Gemini, and never touch `./data/chroma`.**
-12. **Message contents are never logged.** Structured logs carry ids, counts
+12. **Customer text is made storable at the schema boundary.** A client's
+    input is never allowed to surface as a server fault; `StorableText` is
+    where that is enforced, not the endpoints.
+13. **A reply is painted only into the conversation it was requested for.**
+    The frontend captures the conversation id at request time and discards any
+    response that arrives after the customer has moved on — otherwise a slow
+    transcript lands under a newer conversation's title.
+14. **Message contents are never logged.** Structured logs carry ids, counts
     and outcomes only — and never a rate-limit key, which is an IP address or a
-    user id.
+    user id. A feedback comment is customer text too: the rating is logged,
+    the comment is not.
+15. **While a handoff is open, the AI agent does not answer.** The message is
+    recorded for the human; nothing is generated and nothing is learned.
+16. **Staff reach customer data only through a handoff.** No staff route
+    names a conversation or a user.
+17. **`messages.context` is merged in SQL after creation, never
+    read-modify-written.** Two writers share it within seconds of each other.
 
 ---
 
@@ -752,6 +903,32 @@ make that recoverable rather than silent, but nothing runs the backfill
 automatically — it is a manual script today, and a periodic job is the obvious
 next step.
 
+**Memory has no notion of superseding.** The deduplicator answers "is this the
+same fact?", never "does this replace an older one". If a customer corrects
+their name or replaces an appliance, the correction is either dropped as a
+near-duplicate of what it contradicts, or stored alongside it — and both are
+then surfaced as profile facts on the same turn. Fixing it is a design change
+rather than a bug fix: it needs a notion of recency or supersession in the
+store, and a rule for which of two contradictory facts wins.
+
+**Nobody is alerted when a handoff opens.** It appears in the inbox, which
+staff have to be looking at. An email or chat notification is the obvious next
+step, and needs infrastructure this project does not have. Until then, a
+handoff opened outside working hours waits silently.
+
+**Handoff updates are polled, not pushed.** A support agent's reply reaches the
+customer within ~5 s while the page is visible. Fine at this scale; SSE or a
+WebSocket is the upgrade, and would arrive naturally with streaming replies.
+
+**Nothing is learned from a human's conversation.** Memory extraction runs only
+on the AI's own learnable turns, so facts a customer tells a person during a
+handoff are not remembered. Deliberate for now — extraction's prompt was
+written for AI exchanges — but a real gap.
+
+**Feedback is collected, not yet used.** Ratings are stored per message and
+shown to staff, but nothing aggregates them or feeds thumbs-down replies into
+`evals/dataset.json`. That export is the next step to make them pay off.
+
 **Signup still confirms whether an address is registered.** `409 Email already
 registered` is an enumeration oracle. Closing it properly means accepting the
 signup and sending a "you already have an account" email out of band, which
@@ -781,7 +958,9 @@ pure function and keep the router trivial, as both existing branches do.
 
 **A new piece of per-turn provenance** — add a key to `messages.context`. It is
 `JSONB` and `MessageOut` ignores unknown keys, so no migration and no API
-change. This is how `outcome` was added.
+change. This is how `outcome`, `feedback` and `author` were added. Write it at
+creation in `add_message`, or afterwards with `merge_context` — never by
+assigning a new dict through the ORM (§4).
 
 **A new retrieval signal** — note that `retrieve()` deliberately strips
 `_score` and the chunk index. Anything needing them must query

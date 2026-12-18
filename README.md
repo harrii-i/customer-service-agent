@@ -185,7 +185,22 @@ Without a key the app still runs: `/chat` persists the conversation and returns
 a fallback message, logging `llm_success=false`. It never 500s because a
 third-party API had a bad minute.
 
-### 5. Ingest knowledge documents
+### 5. Create a support-staff account (optional)
+
+When the AI agent cannot help after repeated attempts, it hands the
+conversation to a human. Those handoffs appear in the **support inbox** at
+`/staff`, which only staff accounts can open. Sign up in the app as usual,
+then promote the account:
+
+```bash
+python scripts/make_staff.py person@example.com            # grant
+python scripts/make_staff.py person@example.com --revoke   # revoke
+```
+
+There is deliberately no API or UI for this — an endpoint that grants staff
+access is an endpoint someone can find.
+
+### 6. Ingest knowledge documents
 
 ```bash
 python scripts/ingest_knowledge.py

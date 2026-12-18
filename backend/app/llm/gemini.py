@@ -32,9 +32,13 @@ FALLBACK_REPLY = (
 )
 
 # Gemini names the assistant role "model"; our database calls it "assistant".
+# A human support agent's reply ("agent") is the support side of the same
+# conversation, so it maps to "model" too: once a handoff is resolved and the
+# AI agent resumes, it has to know what the person already told the customer,
+# or it will contradict them or repeat advice they have already been given.
 # Roles outside this map (a future "system" / "tool") are not conversation
 # turns, so they are dropped rather than guessed at.
-_ROLE_TO_GEMINI = {"user": "user", "assistant": "model"}
+_ROLE_TO_GEMINI = {"user": "user", "assistant": "model", "agent": "model"}
 
 
 class LlmReply(NamedTuple):

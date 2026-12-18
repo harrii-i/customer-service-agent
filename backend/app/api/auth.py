@@ -94,7 +94,13 @@ def signup(
     _set_auth_cookie(response, token)
     # The password is never logged, here or anywhere.
     logger.info("signup user_id=%s", user.id)
-    return AuthResponse(id=user.id, name=user.name, email=user.email, access_token=token)
+    return AuthResponse(
+        id=user.id,
+        name=user.name,
+        email=user.email,
+        is_staff=user.is_staff,
+        access_token=token,
+    )
 
 
 @router.post(
@@ -119,7 +125,13 @@ def signin(
     token = create_access_token(user.id)
     _set_auth_cookie(response, token)
     logger.info("signin user_id=%s", user.id)
-    return AuthResponse(id=user.id, name=user.name, email=user.email, access_token=token)
+    return AuthResponse(
+        id=user.id,
+        name=user.name,
+        email=user.email,
+        is_staff=user.is_staff,
+        access_token=token,
+    )
 
 
 @router.post("/logout", status_code=204)

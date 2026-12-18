@@ -44,20 +44,44 @@ def save_many(user_id: str, memories: Sequence[dict]) -> list[str]:
     return ids
 
 
-def search(user_id: str, query: str, top_k: int) -> list[dict]:
+def search(
+    user_id: str,
+    query: str,
+    top_k: int,
+    exclude_types: Sequence[str] = (),
+) -> list[dict]:
     """Nearest memories *for this user*, with their similarity attached.
 
     Filtering happens inside the Chroma query via `where`, so another
     customer's memory is never a candidate in the first place.
+
+    `exclude_types` is applied in that same `where`, not afterwards, and the
+    difference is the whole point. `top_k` is a budget of result slots: a
+    caller that discards some of what comes back has already spent those slots
+    and cannot get them refilled. Excluding here means the budget is spent
+    only on memories the caller can actually use — see `memory.retriever`,
+    where the profile types are fetched separately and would otherwise crowd
+    every relevant memory out of the top `top_k`.
     """
     collection = memory_collection()
     if collection.count() == 0 or not query.strip():
         return []
 
+    # Chroma rejects an empty `$nin` list, so the clause is added only when
+    # there is something to exclude rather than passed in a degenerate form.
+    where: dict = {"user_id": user_id}
+    if exclude_types:
+        where = {
+            "$and": [
+                {"user_id": user_id},
+                {"type": {"$nin": list(exclude_types)}},
+            ]
+        }
+
     result = collection.query(
         query_texts=[query],
         n_results=min(top_k, collection.count()),
-        where={"user_id": user_id},
+        where=where,
     )
     if not result["ids"] or not result["ids"][0]:
         return []

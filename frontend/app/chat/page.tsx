@@ -1,10 +1,4 @@
-import ChatWindow from "@/components/chat/ChatWindow";
-import RequireAuth from "@/components/auth/RequireAuth";
-
-export default function ChatPage() {
-  return (
-    <RequireAuth>
-      <ChatWindow />
-    </RequireAuth>
-  );
+/** No conversation selected. The chat itself is rendered by the layout. */
+export default function ChatIndexPage() {
+  return null;
 }

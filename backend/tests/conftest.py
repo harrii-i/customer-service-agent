@@ -79,7 +79,7 @@ def _schema():
 def _clean_tables():
     with engine.begin() as connection:
         connection.execute(
-            text("TRUNCATE messages, conversations, users RESTART IDENTITY CASCADE")
+            text("TRUNCATE handoffs, messages, conversations, users RESTART IDENTITY CASCADE")
         )
         # Checkpoints must not leak between tests either: a stale thread would
         # let a test pass on a previous test's workflow state.
@@ -234,3 +234,20 @@ def other_account(make_client):
 def user_id(account) -> str:
     """The authenticated user's id, as ChromaDB and the graph see it."""
     return account.id
+
+
+@pytest.fixture
+def staff(make_client):
+    """A support agent, signed in on their own client.
+
+    Promoted the only way the application allows — through the repository
+    `scripts/make_staff.py` uses, never through an endpoint, because there is
+    no endpoint.
+    """
+    from app.database.connection import SessionLocal
+    from app.database.repositories import users as user_repo
+
+    member = signup(make_client(), email="agent@example.com", name="Sam Agent")
+    with SessionLocal() as db:
+        user_repo.set_staff(db, user_repo.get_by_email(db, member.email), True)
+    return member

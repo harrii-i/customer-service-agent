@@ -14,12 +14,14 @@ from app.auth.dependencies import get_current_user
 from app.database.connection import get_db
 from app.database.models import User
 from app.database.repositories import conversations as conversation_repo
+from app.database.repositories import handoffs as handoff_repo
 from app.database.repositories import messages as message_repo
 from app.schemas import (
     ConversationCreate,
     ConversationCreated,
     ConversationDetail,
     ConversationSummary,
+    HandoffState,
     MessageOut,
 )
 
@@ -66,10 +68,19 @@ def get_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     messages = message_repo.list_messages(db, conversation_id)
+    handoff = handoff_repo.open_for_conversation(db, conversation_id)
     return ConversationDetail(
         id=conversation.id,
         title=conversation.title,
         created_at=conversation.created_at,
         updated_at=conversation.updated_at,
         messages=[MessageOut.from_model(m) for m in messages],
+        handoff=(
+            HandoffState(
+                status=handoff_repo.status_of(handoff),
+                agent_name=handoff.agent.name if handoff.agent else None,
+            )
+            if handoff is not None
+            else None
+        ),
     )

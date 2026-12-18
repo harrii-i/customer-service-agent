@@ -40,3 +40,9 @@ def get_user(db: Session, user_id: uuid.UUID) -> User | None:
 def get_by_email(db: Session, email: str) -> User | None:
     stmt = select(User).where(User.email == normalise_email(email))
     return db.scalars(stmt).first()
+
+
+def set_staff(db: Session, user: User, is_staff: bool) -> None:
+    """Only `scripts/make_staff.py` calls this. No endpoint does."""
+    user.is_staff = is_staff
+    db.commit()

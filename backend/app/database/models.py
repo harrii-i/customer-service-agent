@@ -1,4 +1,4 @@
-"""SQLAlchemy models: users, conversations, messages.
+"""SQLAlchemy models: users, conversations, messages, handoffs.
 
 These hold *structured application data only*. Long-term semantic memory lives
 in ChromaDB, and LangGraph checkpoint state lives in its own tables managed by
@@ -8,7 +8,19 @@ the LangGraph PostgreSQL checkpointer. Three separate concerns.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, String, Text, func
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    String,
+    Text,
+    false,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -40,6 +52,13 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True)
     # Argon2id digest. Never a password, never returned by any endpoint.
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    # A support agent: may read and answer conversations that have been
+    # handed to a human, and nothing else beyond what a customer can do.
+    # There is no endpoint that sets it — `scripts/make_staff.py` is the only
+    # way in, so an account can never grant itself this.
+    is_staff: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -103,7 +122,8 @@ class Message(Base):
     seq: Mapped[int] = mapped_column(
         BigInteger, Identity(), nullable=False, unique=True
     )
-    # "user" | "assistant" (+ "system" / "tool" later; not shown in the UI).
+    # "user" (the customer) | "assistant" (the AI agent) | "agent" (a human
+    # support agent, writing through a handoff).
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     # What the agent actually used to produce this message: the memories it
@@ -117,3 +137,66 @@ class Message(Base):
     )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+class Handoff(Base):
+    """A conversation the AI agent has handed to a human.
+
+    Created by `/chat` at the moment of escalation, so the handover reply the
+    customer sees is backed by something a person will actually find. While
+    one is open the agent stops answering that conversation: the customer's
+    messages are recorded and wait for the human.
+
+    Status is derived, not stored — `resolved_at` set means resolved,
+    otherwise `claimed_by` set means a person has it, otherwise it is waiting.
+    A separate status column could disagree with the columns it summarises.
+    """
+
+    __tablename__ = "handoffs"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Why the agent gave up, for the person picking it up. Written by code,
+    # never by the customer.
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    # SET NULL rather than CASCADE: removing a staff account must put its
+    # handoffs back in the queue, not delete the record that they happened.
+    claimed_by: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    conversation: Mapped[Conversation] = relationship()
+    agent: Mapped[User | None] = relationship(foreign_keys=[claimed_by])
+
+    __table_args__ = (
+        # At most one open handoff per conversation, enforced by the database.
+        # The conversation lock already makes a second one unreachable through
+        # `/chat`; this makes it impossible.
+        Index(
+            "uq_handoffs_one_open_per_conversation",
+            "conversation_id",
+            unique=True,
+            postgresql_where=text("resolved_at IS NULL"),
+        ),
+    )

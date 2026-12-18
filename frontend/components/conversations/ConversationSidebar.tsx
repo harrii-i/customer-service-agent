@@ -21,11 +21,15 @@ export default function ConversationSidebar({
   activeId,
   onSelect,
   onCreate,
+  open,
 }: {
   conversations: ConversationSummary[];
   activeId: string | null;
   onSelect: (id: string) => void;
   onCreate: () => void;
+  /** Drawer state. Only consulted below `md`, where this is an overlay rather
+   *  than a column; from `md` up it is always on screen. */
+  open: boolean;
 }) {
   const groups = new Map<string, ConversationSummary[]>();
   for (const conversation of conversations) {
@@ -34,7 +38,11 @@ export default function ConversationSidebar({
   }
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50">
+    <aside
+      className={`${
+        open ? "flex" : "hidden"
+      } absolute inset-y-0 left-0 z-20 w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50 md:static md:z-auto md:flex`}
+    >
       <div className="p-3">
         <button
           onClick={onCreate}

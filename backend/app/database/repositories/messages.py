@@ -1,7 +1,8 @@
 import uuid
 from typing import NamedTuple
 
-from sqlalchemy import func, select
+from sqlalchemy import bindparam, func, literal, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, aliased
 
 from app.database.models import Conversation, Message
@@ -11,6 +12,9 @@ from app.database.models import Conversation, Message
 # extraction now runs after the response is sent, so a process that dies in
 # between leaves a reply with no memories and nothing else to say so.
 MEMORY_EXTRACTED = "memory_extracted"
+# The customer's rating of an assistant reply: {"rating": "up"|"down",
+# "comment": str | None}. Absent means not rated.
+FEEDBACK = "feedback"
 
 
 def add_message(
@@ -59,18 +63,62 @@ def recent_messages(
     return list(reversed(list(db.scalars(stmt))))
 
 
-def mark_memory_extracted(db: Session, message_id: uuid.UUID) -> None:
-    """Record that this message's exchange has been considered for memory.
+def merge_context(db: Session, message_id: uuid.UUID, patch: dict) -> None:
+    """Set keys in a message's `context` without touching the others.
 
-    The flag is reassigned rather than mutated in place: SQLAlchemy does not
-    track in-place changes to a JSONB dict, so `context[key] = True` would be
-    silently dropped at flush and every message would look unextracted forever.
+    Done in SQL (`context || patch`), not by reading the dict into Python and
+    writing it back. Two writers now share this column — background memory
+    extraction marks a reply moments after it is sent, and the customer can
+    rate that same reply in those same moments. A read-modify-write erases any
+    write that commits between its read and its write-back, so whichever of
+    the two landed inside the other's window would silently lose its key. The
+    database applies `||` to the row as it is at write time, so there is no
+    window.
     """
-    message = db.get(Message, message_id)
-    if message is None:
-        return
-    message.context = {**(message.context or {}), MEMORY_EXTRACTED: True}
+    db.execute(
+        update(Message)
+        .where(Message.id == message_id)
+        .values(
+            context=func.coalesce(Message.context, literal({}, JSONB)).op("||")(
+                bindparam("patch", patch, type_=JSONB)
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
+    # An UPDATE issued as SQL bypasses objects this session already holds, so
+    # drop them; the next read then sees the merged value.
+    db.expire_all()
+
+
+def remove_context_key(db: Session, message_id: uuid.UUID, key: str) -> None:
+    """Delete one key from `context`, atomically, for the same reason."""
+    db.execute(
+        update(Message)
+        .where(Message.id == message_id)
+        .values(context=Message.context.op("-")(key))
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    db.expire_all()
+
+
+def mark_memory_extracted(db: Session, message_id: uuid.UUID) -> None:
+    """Record that this message's exchange has been considered for memory."""
+    merge_context(db, message_id, {MEMORY_EXTRACTED: True})
+
+
+def get_owned_message(
+    db: Session, message_id: uuid.UUID, user_id: uuid.UUID
+) -> Message | None:
+    """A message, only if it is in a conversation this user owns. Ownership is
+    in the query, as with `get_conversation_for_user`."""
+    stmt = (
+        select(Message)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(Message.id == message_id, Conversation.user_id == user_id)
+    )
+    return db.scalars(stmt).first()
 
 
 class PendingExchange(NamedTuple):

@@ -338,14 +338,22 @@ def test_a_failed_generation_does_not_count_as_an_attempt(
 
 
 def test_an_escalation_is_not_itself_another_failed_attempt(
-    client: TestClient, account, ingested
+    client: TestClient, account, ingested, staff
 ):
     """Having handed over once, the agent starts again rather than escalating
-    on every subsequent message."""
+    on every subsequent message.
+
+    The agent now stays silent while the human has the conversation (see
+    `test_handoffs`), so "starts again" is checked where it can happen: once
+    the handoff is resolved and the conversation comes back.
+    """
     conversation_id = start_conversation(client)
     for _ in range(LIMIT):
         body = ask(client, conversation_id, UNANSWERABLE)
     assert body["message"] == HANDOFF_REPLY
+
+    [handoff] = staff.client.get("/staff/handoffs").json()
+    staff.client.post(f"/staff/handoffs/{handoff['id']}/resolve")
 
     body = ask(client, conversation_id, UNANSWERABLE)
     assert body["message"] == STUB_REPLY, "escalation restarted the run"
@@ -384,16 +392,22 @@ def test_escalation_is_scoped_to_one_conversation(
 
 
 def test_the_api_contract_is_unchanged(client: TestClient, account, ingested):
-    """Escalation is internal. The response keeps exactly the fields the
-    frontend already reads."""
+    """The response keeps exactly the fields the frontend reads.
+
+    `handed_off` is the one addition, made with the handoff feature: it is how
+    a client learns, from the turn itself, that a person now has the
+    conversation. Pinned here so any further change is a decision.
+    """
     conversation_id = start_conversation(client)
     for _ in range(LIMIT):
         body = ask(client, conversation_id, UNANSWERABLE)
 
     assert body["message"] == HANDOFF_REPLY
+    assert body["handed_off"] is True
     assert set(body) == {
         "conversation_id",
         "message",
+        "handed_off",
         "memory_used",
         "memories",
         "sources",

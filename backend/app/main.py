@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.checkpointer import setup_checkpointer
-from app.api import auth, chat, conversations, memories
+from app.api import auth, chat, conversations, feedback, memories, staff
 from app.config import get_settings
 from app.database.connection import engine
 
@@ -71,3 +71,5 @@ app.include_router(auth.router)
 app.include_router(conversations.router)
 app.include_router(chat.router)
 app.include_router(memories.router)
+app.include_router(feedback.router)
+app.include_router(staff.router)

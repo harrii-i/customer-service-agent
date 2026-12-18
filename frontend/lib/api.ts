@@ -2,7 +2,10 @@ import type {
   ChatResponse,
   ConversationDetail,
   ConversationSummary,
+  Handoff,
+  HandoffDetail,
   Memory,
+  Rating,
   User,
 } from "@/types/api";
 
@@ -115,4 +118,48 @@ export function deleteMemory(memoryId: string) {
 
 export function forgetAllMemories() {
   return request<void>("/memories", { method: "DELETE" });
+}
+
+// --- feedback ----------------------------------------------------------------
+
+/** Set, replace or clear (`rating: null`) the rating on an assistant reply. */
+export function rateMessage(
+  messageId: string,
+  rating: Rating | null,
+  comment?: string,
+) {
+  return request<{ message_id: string; rating: Rating | null; comment: string | null }>(
+    `/messages/${messageId}/feedback`,
+    { method: "PUT", body: JSON.stringify({ rating, comment: comment || null }) },
+  );
+}
+
+// --- staff -------------------------------------------------------------------
+// Every one of these is a 403 for an account that is not staff.
+
+export function listHandoffs(state: "open" | "resolved") {
+  return request<Handoff[]>(`/staff/handoffs?state=${state}`);
+}
+
+export function getHandoff(handoffId: string) {
+  return request<HandoffDetail>(`/staff/handoffs/${handoffId}`);
+}
+
+export function claimHandoff(handoffId: string) {
+  return request<HandoffDetail>(`/staff/handoffs/${handoffId}/claim`, {
+    method: "POST",
+  });
+}
+
+export function replyToHandoff(handoffId: string, message: string) {
+  return request<HandoffDetail>(`/staff/handoffs/${handoffId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function resolveHandoff(handoffId: string) {
+  return request<HandoffDetail>(`/staff/handoffs/${handoffId}/resolve`, {
+    method: "POST",
+  });
 }

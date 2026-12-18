@@ -12,6 +12,7 @@ from app.config import get_settings
 from app.database.connection import SessionLocal, get_db
 from app.database.models import User
 from app.database.repositories import conversations as conversation_repo
+from app.database.repositories import handoffs as handoff_repo
 from app.database.repositories import messages as message_repo
 from app.locks import conversation_locks
 from app.memory import ingest
@@ -117,6 +118,22 @@ def chat(
         conversation_repo.set_title_if_empty(db, conversation, user_message)
         message_repo.add_message(db, conversation.id, "user", user_message)
 
+        # A human has this conversation. The message is recorded for them and
+        # the AI agent says nothing: answering over the top of a person who
+        # has been told "a human will pick this up" is exactly the experience
+        # the handoff exists to end. Checked inside the lock, so it cannot
+        # race the escalation that opens one.
+        if handoff_repo.open_for_conversation(db, conversation.id) is not None:
+            logger.info(
+                "chat_with_human conversation_id=%s user_id=%s latency=%.2fs",
+                conversation.id,
+                current_user.id,
+                time.perf_counter() - started,
+            )
+            return ChatResponse(
+                conversation_id=conversation.id, message=None, handed_off=True
+            )
+
         # --- Run the LangGraph workflow. --------------------------------------
         # The user message is persisted *before* this, so a failed run never
         # loses what the customer typed. History therefore already ends with it.
@@ -127,6 +144,7 @@ def chat(
         history = message_repo.recent_messages(
             db, conversation.id, settings.history_message_limit
         )
+        recent_outcomes = escalation.outcomes_from(history)
         result = get_graph().invoke(
             initial_state(),
             context=AgentContext(
@@ -141,7 +159,7 @@ def chat(
                 # from the checkpoint: every run is handed a fresh
                 # `initial_state()`, so nothing in `AgentState` survives into
                 # the next request.
-                recent_outcomes=escalation.outcomes_from(history),
+                recent_outcomes=recent_outcomes,
             ),
             # One conversation is one resumable run. The checkpoint records
             # where the workflow got to; the transcript stays in `messages`.
@@ -158,6 +176,21 @@ def chat(
         memories = result["memories"]
         sources = result["documents"]
         # ----------------------------------------------------------------------
+
+        # The handover reply promises a person. Record the handoff *before*
+        # the reply, so if anything fails in between, the failure is a
+        # customer who is in the queue without having been told — not one who
+        # was told and is in no queue at all.
+        if outcome == escalation.ESCALATED:
+            handoff_repo.open_handoff(
+                db,
+                conversation.id,
+                reason=(
+                    f"{escalation.consecutive_ungrounded(recent_outcomes) + 1} "
+                    "consecutive replies found nothing in the documentation "
+                    "or the customer's history"
+                ),
+            )
 
         # The fallback is persisted too, so the stored transcript matches what
         # the customer actually saw on screen. What the agent used is persisted
@@ -206,6 +239,7 @@ def chat(
     return ChatResponse(
         conversation_id=conversation.id,
         message=response_text,
+        handed_off=outcome == escalation.ESCALATED,
         memory_used=bool(memories),
         memories=memories,
         sources=sources,
