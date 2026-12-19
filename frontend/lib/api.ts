@@ -9,8 +9,12 @@ import type {
   User,
 } from "@/types/api";
 
+/** CSAM's own ports are 8001 (API) and 3001 (UI), not the framework defaults:
+ *  8000 and 3000 are what every other local Django / FastAPI / Next project
+ *  reaches for first, and a request that lands on one of *those* fails in a
+ *  confusing way — a 404 from someone else's server. */
 export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001";
 
 /** Thrown for any non-2xx response, carrying the backend's own message where
  *  it has one. The backend never puts internal errors in `detail`, so this is
@@ -36,7 +40,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
     });
   } catch {
-    throw new ApiError("Could not reach the server. Is the backend running?", 0);
+    // A refused connection and a CORS rejection look identical from here:
+    // the browser hides which it was. Name both, with the address tried.
+    throw new ApiError(
+      `Could not reach the server at ${API_BASE}. Is the backend running, and ` +
+        "is its FRONTEND_ORIGIN set to this page's address?",
+      0,
+    );
   }
 
   if (!res.ok) {
@@ -50,7 +60,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         return undefined;
       })
       .catch(() => undefined);
-    throw new ApiError(detail ?? `Request failed (${res.status})`, res.status);
+    // Every error this backend sends is JSON. A non-JSON error means the
+    // request reached some other server — typically another project bound to
+    // the port NEXT_PUBLIC_API_URL names — so say that, not a bare status.
+    const fromThisBackend = (res.headers.get("content-type") ?? "").includes(
+      "application/json",
+    );
+    throw new ApiError(
+      detail ??
+        (fromThisBackend
+          ? `Request failed (${res.status})`
+          : `The server at ${API_BASE} answered ${res.status} but is not the ` +
+            "CSAM backend. Check NEXT_PUBLIC_API_URL and which process holds that port."),
+      res.status,
+    );
   }
 
   if (res.status === 204) return undefined as T;

@@ -109,7 +109,7 @@ class Settings(BaseSettings):
     # the time it is checked.
     max_message_chars: int = 4000
 
-    frontend_origin: str = "http://localhost:3000"
+    frontend_origin: str = "http://localhost:3001"
 
     # --- Rate limiting ------------------------------------------------------
     # `max_message_chars` caps how big one request is; these cap how many there

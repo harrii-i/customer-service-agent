@@ -11,10 +11,10 @@ file is only about this directory.
 
 ```bash
 npm install
-npm run dev          # http://localhost:3000
+npm run dev          # http://localhost:3001
 ```
 
-The backend must be running at `http://localhost:8000`, or set
+The backend must be running at `http://localhost:8001`, or set
 `NEXT_PUBLIC_API_URL` to point elsewhere. That is the only environment variable
 this app reads, and it is deliberately the only one: **no secret belongs here.**
 The Gemini key, the database and every model call stay behind FastAPI.

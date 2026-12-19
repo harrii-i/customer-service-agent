@@ -37,8 +37,8 @@ Four processes, three of them local in development:
 
 | Process | Role |
 |---|---|
-| Next.js (`:3000`) | Browser UI. Holds no secret — the session token is an httpOnly cookie it cannot read. |
-| FastAPI (`:8000`) | The only process that talks to Gemini, PostgreSQL or ChromaDB. |
+| Next.js (`:3001`) | Browser UI. Holds no secret — the session token is an httpOnly cookie it cannot read. |
+| FastAPI (`:8001`) | The only process that talks to Gemini, PostgreSQL or ChromaDB. |
 | PostgreSQL (`:5432`) | Application data **and** LangGraph checkpoints. One durable store. |
 | ChromaDB | Embedded, not a server. A persistent client inside the FastAPI process. |
 

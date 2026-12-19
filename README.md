@@ -145,10 +145,16 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # then set DATABASE_URL, GEMINI_API_KEY, JWT_SECRET
 alembic upgrade head          # create/update the schema
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8001
 ```
 
-Open http://localhost:8000/docs.
+Open http://localhost:8001/docs.
+
+CSAM uses **8001** (API) and **3001** (UI) rather than the framework defaults,
+so it can run alongside other local projects that already hold 8000 and 3000.
+If you change either, change `FRONTEND_ORIGIN` in `backend/.env` and
+`NEXT_PUBLIC_API_URL` in `frontend/.env.local` to match — the browser rejects
+every request from an origin the backend does not list.
 
 `JWT_SECRET` must be at least 32 bytes ([RFC 7518 §3.2](https://www.rfc-editor.org/rfc/rfc7518#section-3.2));
 the app refuses to start otherwise rather than accept forgeable tokens:
@@ -168,11 +174,11 @@ brought forward with `alembic stamp 0001_baseline && alembic upgrade head`.
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local    # NEXT_PUBLIC_API_URL=http://localhost:8000
+cp .env.example .env.local    # NEXT_PUBLIC_API_URL=http://localhost:8001
 npm run dev
 ```
 
-Open http://localhost:3000.
+Open http://localhost:3001.
 
 ### 4. Configure Gemini
 
@@ -320,7 +326,7 @@ own, so a failure has one plausible cause.
 
 ## Demo
 
-Sign up at http://localhost:3000/signup, then:
+Sign up at http://localhost:3001/signup, then:
 
 **Conversation 1** — "My name is Rahul. I own a WM-200 washing machine."
 → memory saved: user name, product.
